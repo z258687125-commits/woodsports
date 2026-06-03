@@ -28,8 +28,8 @@ from core.mt5_connector import mt5_connector
 from core.regime_detector import (
     detect_regime, MarketRegime, get_strategy_weights, select_model_by_weight
 )
-from core.strategy_b_m5 import strategy_b_signal
-from core.strategy_t_m5 import strategy_t_signal
+from core.strategy_b_m1 import strategy_b_m1_signal
+from core.strategy_t_m1 import strategy_t_m1_signal
 from core.risk_manager import risk_manager, RiskStatus
 from core.order_executor import order_executor, TrailAction
 from core.logger import logger
@@ -54,11 +54,13 @@ signal.signal(signal.SIGTERM, signal_handler)
 
 def get_signal(strategy_model: str, df_m5, df_m1=None) -> Optional[dict]:
     """
-    B+T 双模型信号
+    B+T 双模型信号 — M1版本
     返回: {"direction": "LONG"/"SHORT", "entry_price": xxx, "sl": xxx, "confidence": xxx}
     """
+    df = df_m1 if df_m1 is not None else df_m5
+
     if strategy_model == "B":
-        signal = strategy_b_signal(df_m5)
+        signal = strategy_b_m1_signal(df)
         if signal is None:
             return None
         return {
@@ -69,7 +71,7 @@ def get_signal(strategy_model: str, df_m5, df_m1=None) -> Optional[dict]:
             "signal_obj": signal,
         }
     elif strategy_model == "T":
-        signal = strategy_t_signal(df_m5)
+        signal = strategy_t_m1_signal(df)
         if signal is None:
             return None
         return {
@@ -360,9 +362,14 @@ def main_loop(dry_run: bool = False):
 
                 # 打印状态
                 action = result["action"]
-                if action != "NONE" and action != "NO_SIGNAL":
-                    logger.info(f"[{action}] {result.get('details', {}).get('regime', '?')} | "
-                                f"{result.get('details', {}).get('session', {}).get('session', '?')}")
+                if action not in ("NONE",):
+                    if action == "NO_SIGNAL":
+                        if tick_count % 30 == 0:  # 每30秒报一次心跳
+                            logger.info(f"[SCAN] {result.get('details', {}).get('regime', '?')} | "
+                                        f"{result.get('details', {}).get('session', {}).get('session', '?')} | no signal")
+                    else:
+                        logger.info(f"[{action}] {result.get('details', {}).get('regime', '?')} | "
+                                    f"{result.get('details', {}).get('session', {}).get('session', '?')}")
 
             # 管理已有持仓（每次循环都检查）
             if not dry_run and mt5_connector.connected:

@@ -176,8 +176,7 @@ trades = []
 for i in range(200, len(df)):
     if i <= until:
         continue
-    if 1 <= df.index[i].hour < 8:
-        continue
+    # 24h交易，无时间过滤
     sig = signal_from_row(df, i)
     if sig is None:
         continue
