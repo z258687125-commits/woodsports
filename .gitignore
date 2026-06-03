@@ -18,6 +18,9 @@ logs/
 .vscode/
 .idea/
 
+# Claude Code
+.claude/
+
 # 环境
 venv/
 .env

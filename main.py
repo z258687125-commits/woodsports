@@ -55,7 +55,7 @@ signal.signal(signal.SIGTERM, signal_handler)
 def get_signal(strategy_model: str, df_m5, df_m1=None) -> Optional[dict]:
     """
     B+T 双模型信号 — M1版本
-    返回: {"direction": "LONG"/"SHORT", "entry_price": xxx, "sl": xxx, "confidence": xxx}
+    返回: {"direction": "LONG"/"SHORT", "entry_price": xxx, "sl": xxx, "tp": xxx, "confidence": xxx}
     """
     df = df_m1 if df_m1 is not None else df_m5
 
@@ -67,6 +67,7 @@ def get_signal(strategy_model: str, df_m5, df_m1=None) -> Optional[dict]:
             "direction": signal.direction,
             "entry_price": signal.entry_price,
             "sl": signal.stop_loss,
+            "tp": getattr(signal, 'take_profit', 0) or 0,
             "confidence": signal.confidence,
             "signal_obj": signal,
         }
@@ -78,6 +79,7 @@ def get_signal(strategy_model: str, df_m5, df_m1=None) -> Optional[dict]:
             "direction": signal.direction,
             "entry_price": signal.entry_price,
             "sl": signal.stop_loss,
+            "tp": getattr(signal, 'take_profit', 0) or 0,
             "confidence": signal.confidence,
             "signal_obj": signal,
         }
@@ -94,6 +96,7 @@ def execute_signal(signal_data: dict, strategy_model: str,
     direction = signal_data["direction"]
     entry_price = signal_data["entry_price"]
     sl_price = signal_data["sl"]
+    tp_price = signal_data.get("tp", 0) or 0
     confidence = signal_data["confidence"]
 
     # 最低置信度过滤
@@ -121,6 +124,7 @@ def execute_signal(signal_data: dict, strategy_model: str,
         direction=direction,
         entry_price=0,  # 市价
         sl_price=sl_price,
+        tp_price=tp_price,
         comment=comment,
     )
 
@@ -146,13 +150,18 @@ def execute_signal(signal_data: dict, strategy_model: str,
     return True
 
 
+# 时间止损追踪: ticket → {"open_time": datetime, "bars_held": int}
+_position_open_times: Dict[int, Dict] = {}
+# 最近平仓信息: 用于避免同向秒开，但允许反手
+_last_close_info = None  # {"direction": "LONG"/"SHORT", "bar_time": xxx}
+
+
 def monitor_exit_conditions():
     """
     检查已有持仓是否需要退出
-    处理: 移动止损更新 / 策略止损触发
+    处理: 移动止损更新 / 时间止损 / 检测MT5止损止盈
     返回: 已退出的持仓列表
     """
-    # 获取行情数据用于移动止损更新
     tick = mt5_connector.get_current_tick()
     if tick is None:
         return []
@@ -163,7 +172,6 @@ def monitor_exit_conditions():
     # 检查新闻收紧
     should_tighten, tighten_distance = risk_manager.should_tighten_trailing()
     if should_tighten:
-        # 对所有活跃持仓收紧
         for ticket in order_executor.get_active_tickets():
             pos = order_executor.get_position(ticket)
             if pos:
@@ -174,48 +182,94 @@ def monitor_exit_conditions():
     # 更新移动止损
     updates = order_executor.update_trailing_stops(bid, ask)
 
+    # ---- 时间止损检查（按M1 K线计数）----
+    from config.settings import TIME_STOP_BARS
+    global _last_close_info
+
+    # 只取一次M1数据，复用给所有持仓
+    df_m1_for_ts = mt5_connector.get_rates("M1")
+    latest_bar_time = df_m1_for_ts.index[-1] if df_m1_for_ts is not None and len(df_m1_for_ts) > 0 else None
+
+    for ticket in list(order_executor.get_active_tickets()):
+        pos = order_executor.get_position(ticket)
+        if pos is None:
+            continue
+
+        if ticket not in _position_open_times:
+            _position_open_times[ticket] = {"open_time": datetime.now(BJT), "last_bar_time": None}
+
+        last = _position_open_times[ticket].get("last_bar_time")
+        if latest_bar_time is not None and last is not None and latest_bar_time != last:
+            _position_open_times[ticket]["bars_held"] = _position_open_times[ticket].get("bars_held", 0) + 1
+        _position_open_times[ticket]["last_bar_time"] = latest_bar_time
+
+        bars_held = _position_open_times[ticket].get("bars_held", 0)
+
+        # 时间止损: 持仓超过N根M1 K线且未盈利 → 退出
+        if bars_held >= TIME_STOP_BARS and pos["profit"] <= 0:
+            logger.info(f"[时间止损] ticket={ticket} | 持仓{bars_held}根K线未盈利 | 强制平仓")
+            closed_dir = pos.get("direction", "")
+            success = order_executor.close_position(ticket)
+            if success:
+                _last_close_info = {"direction": closed_dir, "bar_time": latest_bar_time}
+                _record_closed_trade(ticket, "TIME_STOP")
+                _position_open_times.pop(ticket, None)
+                order_executor.active_trailing_stops.pop(ticket, None)
+
     # 检查是否被MT5止损/止盈
     closed = []
     for ticket in order_executor.get_active_tickets():
         pos = order_executor.get_position(ticket)
         if pos is None:
-            # 持仓已消失（被止损/止盈/手动平仓）
-            closed.append(ticket)
+            # 从 trailing stop 取方向（position 已消失但 trail 还在）
+            trail = order_executor.active_trailing_stops.get(ticket)
+            closed_dir = trail.direction if trail else ""
+            closed.append((ticket, closed_dir))
             order_executor.active_trailing_stops.pop(ticket, None)
+            _position_open_times.pop(ticket, None)
 
-    # 记录已平仓的交易
-    for ticket in closed:
+    for ticket, closed_dir in closed:
+        _last_close_info = {"direction": closed_dir, "bar_time": latest_bar_time}
         _record_closed_trade(ticket, "STOP_OUT")
 
     return updates
 
 
 def _record_closed_trade(ticket: int, exit_reason: str = "UNKNOWN"):
-    """更新数据库中的交易出场信息"""
-    # 从最近交易中查找该ticket
-    trades = db.get_recent_trades(50)
-    for trade in trades:
-        if trade["ticket"] == ticket and trade["exit_time"] is None:
-            # 更新出场信息
-            now = datetime.now(BJT).isoformat()
-            entry_price = trade["entry_price"]
-            # 这里我们从当前持仓历史中获取（如果仍有的话）
-            # 实际平仓价从MT5历史订单中获取
-            history = mt5_connector.get_positions()  # 活跃的
-            # 如果是历史订单，用 history_orders
-            import MetaTrader5 as mt5
-            from datetime import timedelta
-            history_orders = mt5.history_orders_get(
-                ticket=ticket,
-            )
+    """更新数据库中的交易出场信息（含成交价和盈亏）"""
+    try:
+        import MetaTrader5 as mt5
+        from datetime import timedelta
 
-            # 简化处理：标记已关闭
+        # 从历史订单获取实际平仓价
+        history = mt5.history_deals_get(ticket=ticket)
+        exit_price = None
+        profit = None
+        if history and len(history) > 0:
+            for deal in history:
+                if deal.entry == 1:  # entry=1 means exit deal
+                    exit_price = deal.price
+                    profit = deal.profit
+                    break
+            # 如果没找到entry=1，用最后一笔
+            if exit_price is None:
+                exit_price = history[-1].price
+                profit = history[-1].profit
+
+        now = datetime.now(BJT).isoformat()
+        if exit_price is not None:
+            db.conn.execute("""
+                UPDATE trades SET exit_time = ?, exit_price = ?, profit_loss = ?, exit_reason = ?
+                WHERE ticket = ? AND exit_time IS NULL
+            """, (now, exit_price, profit, exit_reason, ticket))
+        else:
             db.conn.execute("""
                 UPDATE trades SET exit_time = ?, exit_reason = ?
                 WHERE ticket = ? AND exit_time IS NULL
             """, (now, exit_reason, ticket))
-            db.conn.commit()
-            break
+        db.conn.commit()
+    except Exception as e:
+        logger.warning(f"记录平仓失败 ticket={ticket}: {e}")
 
 
 def scan_and_trade(dry_run: bool = False) -> Dict:
@@ -262,8 +316,11 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
         "spread": int(latest_m5.get('spread', 0)),
     })
 
-    # 4. 市场状态识别
-    regime, regime_details = detect_regime(df_m5)
+    # 4. 市场状态识别（用闭合K线，与回测一致）
+    # 去掉当前未闭合的最后一根K线
+    df_m5_closed = df_m5.iloc[:-1] if len(df_m5) > 1 else df_m5
+    df_m1_closed = df_m1.iloc[:-1] if len(df_m1) > 1 else df_m1
+    regime, regime_details = detect_regime(df_m5_closed)
     result["details"]["regime"] = regime.value
     result["details"]["regime_details"] = regime_details
 
@@ -298,8 +355,24 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
     result["details"]["adjusted_weights"] = adjusted_weights
     result["details"]["chosen_model"] = chosen_model
 
-    # 8. 获取信号
-    signal_data = get_signal(chosen_model, df_m5)
+    # 8. 平仓后过滤: 同一K线内禁止同向重开，但反手放行
+    global _last_close_info
+    if _last_close_info is not None and df_m1 is not None and len(df_m1) > 0:
+        current_bar = df_m1.index[-1]
+        if current_bar != _last_close_info["bar_time"]:
+            # 新K线闭合，清除记录
+            _last_close_info = None
+
+    signal_data = get_signal(chosen_model, df_m5_closed, df_m1_closed)
+
+    if signal_data is not None and _last_close_info is not None:
+        if signal_data["direction"] == _last_close_info["direction"]:
+            result["action"] = "SKIP_REENTRY"
+            result["details"]["reason"] = f"同向{signal_data['direction']}刚平仓，等待新确认"
+            return result
+        else:
+            logger.info(f"[反手] {_last_close_info['direction']} → {signal_data['direction']} 趋势可能反转")
+            _last_close_info = None  # 允许反手，清除记录
     if signal_data is None:
         result["action"] = "NO_SIGNAL"
         result["details"]["reason"] = f"模型{chosen_model}无信号"
@@ -309,6 +382,7 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
         "direction": signal_data["direction"],
         "entry": signal_data["entry_price"],
         "sl": signal_data["sl"],
+        "tp": signal_data.get("tp", 0),
         "confidence": signal_data["confidence"],
     }
 
@@ -329,6 +403,46 @@ def main_loop(dry_run: bool = False):
     """主循环"""
     global running
 
+    # 防止重复启动
+    import tempfile, os as _os
+    lock_file = _os.path.join(tempfile.gettempdir(), "xauusd_trading.lock")
+    if _os.path.exists(lock_file):
+        try:
+            with open(lock_file) as f:
+                old_pid = f.read().strip()
+            # 检查旧进程是否还活着
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x0400, False, int(old_pid))
+            if handle:
+                kernel32.CloseHandle(handle)
+                # 进程还在跑，拒绝重复启动
+                print(f"[提示] B+T 交易系统已在运行中，无需重复启动")
+                print(f"        两个模型同时工作，一个窗口就够了")
+                return
+            else:
+                # 进程已死，清理锁文件
+                _os.remove(lock_file)
+        except Exception:
+            try:
+                _os.remove(lock_file)
+            except Exception:
+                pass
+    with open(lock_file, "w") as f:
+        f.write(str(_os.getpid()))
+
+    try:
+        _main_loop_inner(dry_run)
+    finally:
+        try:
+            _os.remove(lock_file)
+        except Exception:
+            pass
+
+
+def _main_loop_inner(dry_run: bool = False):
+    global running
+
     logger.info("═" * 50)
     logger.info("XAUUSD 量化交易系统 启动")
     logger.info(f"账户: {mt5_connector.MT5_ACCOUNT if hasattr(mt5_connector, 'MT5_ACCOUNT') else '?'}")
@@ -347,29 +461,36 @@ def main_loop(dry_run: bool = False):
         logger.info("模拟模式：跳过MT5连接")
 
     tick_count = 0
-    scan_interval = 1  # 秒
-    last_bar_time_m1 = None
+    scan_interval = 0.5  # 秒（高频轮询K线闭合时刻）
+    last_bar_time_m1 = None  # 避免同一根K线重复扫描
+    scan_count = 0  # 心跳计数器
 
     while running:
         try:
             tick_count += 1
 
-            # 检查K线是否更新（新K线=重新扫描策略）
+            # 只在K线闭合瞬间扫描（新K线第0-2秒 = 上一根刚闭合）
             is_new_bar = mt5_connector.is_bar_closed("M1") if not dry_run else (tick_count % 60 == 0)
 
-            if is_new_bar or tick_count % 3 == 0:  # 每3秒扫描一次
-                result = scan_and_trade(dry_run)
+            if is_new_bar:
+                # 防止同一闭合瞬间重复扫描
+                current_bar_time = mt5_connector.get_rates("M1") if not dry_run else None
+                current_bar_time = current_bar_time.index[-1] if current_bar_time is not None and len(current_bar_time) > 0 else tick_count
 
-                # 打印状态
-                action = result["action"]
-                if action not in ("NONE",):
-                    if action == "NO_SIGNAL":
-                        if tick_count % 30 == 0:  # 每30秒报一次心跳
-                            logger.info(f"[SCAN] {result.get('details', {}).get('regime', '?')} | "
-                                        f"{result.get('details', {}).get('session', {}).get('session', '?')} | no signal")
-                    else:
-                        logger.info(f"[{action}] {result.get('details', {}).get('regime', '?')} | "
-                                    f"{result.get('details', {}).get('session', {}).get('session', '?')}")
+                if last_bar_time_m1 is None or current_bar_time != last_bar_time_m1:
+                    last_bar_time_m1 = current_bar_time
+                    result = scan_and_trade(dry_run)
+                    scan_count += 1
+
+                    action = result["action"]
+                    if action not in ("NONE",):
+                        if action == "NO_SIGNAL":
+                            if scan_count % 5 == 0:  # 每5根K线报一次心跳
+                                logger.info(f"[SCAN] {result.get('details', {}).get('regime', '?')} | "
+                                            f"{result.get('details', {}).get('session', {}).get('session', '?')} | no signal")
+                        else:
+                            logger.info(f"[{action}] {result.get('details', {}).get('regime', '?')} | "
+                                        f"{result.get('details', {}).get('session', {}).get('session', '?')}")
 
             # 管理已有持仓（每次循环都检查）
             if not dry_run and mt5_connector.connected:
