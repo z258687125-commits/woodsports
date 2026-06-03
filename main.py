@@ -99,6 +99,13 @@ def execute_signal(signal_data: dict, strategy_model: str,
     tp_price = signal_data.get("tp", 0) or 0
     confidence = signal_data["confidence"]
 
+    # 实盘滑点缓冲：技术止损位外扩
+    from config.settings import SL_SLIPPAGE
+    if direction.upper() == "LONG":
+        sl_price = round(sl_price - SL_SLIPPAGE, 2)
+    else:
+        sl_price = round(sl_price + SL_SLIPPAGE, 2)
+
     # 最低置信度过滤
     if confidence < 0.5:
         logger.debug(f"信号置信度{confidence:.2f}<0.5，跳过")
@@ -360,7 +367,6 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
     if _last_close_info is not None and df_m1 is not None and len(df_m1) > 0:
         current_bar = df_m1.index[-1]
         if current_bar != _last_close_info["bar_time"]:
-            # 新K线闭合，清除记录
             _last_close_info = None
 
     signal_data = get_signal(chosen_model, df_m5_closed, df_m1_closed)
@@ -372,7 +378,7 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
             return result
         else:
             logger.info(f"[反手] {_last_close_info['direction']} → {signal_data['direction']} 趋势可能反转")
-            _last_close_info = None  # 允许反手，清除记录
+            _last_close_info = None
     if signal_data is None:
         result["action"] = "NO_SIGNAL"
         result["details"]["reason"] = f"模型{chosen_model}无信号"

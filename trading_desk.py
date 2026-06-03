@@ -592,6 +592,9 @@ class TradingDesk:
         try:
             db.connect()
             trades = db.get_recent_trades(200)
+            if not trades:
+                db.close()
+                return
             for t in reversed(trades):
                 entry_t = t.get("entry_time", "")[:16] if t.get("entry_time") else ""
                 pnl = t.get("profit_loss") or 0
@@ -606,7 +609,6 @@ class TradingDesk:
                 ), tags=(tag,))
             self.hist_tree.tag_configure("盈", foreground=GREEN)
             self.hist_tree.tag_configure("亏", foreground=RED)
-            db.close()
         except Exception as e:
             self._log(f"[错误] 加载交易记录: {e}")
 
@@ -650,7 +652,6 @@ class TradingDesk:
             self.summary_text.insert(tk.END,
                 f"{'合计':<12} {tot_trades:>7} {'':>6} {'':>6} ${tot_pnl:>+9.2f}\n")
 
-            db.close()
         except Exception as e:
             self._log(f"[错误] 加载每日总结: {e}")
 

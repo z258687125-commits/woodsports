@@ -170,7 +170,7 @@ class TradingEngine:
                 result["details"]["reason"] = reason
                 return result
 
-        # 平仓后过滤
+        # 平仓后过滤：同一K线禁止同向重开，反手放行
         if self._last_close_info is not None and len(df_m1) > 0:
             current_bar = df_m1.index[-1]
             if current_bar != self._last_close_info["bar_time"]:
@@ -190,7 +190,7 @@ class TradingEngine:
         if self._last_close_info is not None:
             if signal_data["direction"] == self._last_close_info["direction"]:
                 result["action"] = "SKIP_REENTRY"
-                result["details"]["reason"] = f"同向{signal_data['direction']}刚平仓"
+                result["details"]["reason"] = f"同向{signal_data['direction']}刚平仓，等待新确认"
                 return result
             else:
                 self._log(f"[反手] {self._last_close_info['direction']} → {signal_data['direction']}")
@@ -231,6 +231,13 @@ class TradingEngine:
         sl = signal_data["sl"]
         tp = signal_data.get("tp", 0) or 0
 
+        # 实盘滑点缓冲
+        from config.settings import SL_SLIPPAGE
+        if direction.upper() == "LONG":
+            sl = round(sl - SL_SLIPPAGE, 2)
+        else:
+            sl = round(sl + SL_SLIPPAGE, 2)
+
         result = order_executor.place_order(
             direction=direction, entry_price=0,
             sl_price=sl, tp_price=tp,
@@ -240,6 +247,7 @@ class TradingEngine:
             return None
 
         try:
+            db.connect()
             db.insert_trade({
                 "ticket": result["ticket"],
                 "direction": direction,
@@ -316,6 +324,7 @@ class TradingEngine:
                         profit = d.profit
                         break
             now = datetime.now(BJT).isoformat()
+            db.connect()
             db.conn.execute("""
                 UPDATE trades SET exit_time = ?, exit_price = ?, profit_loss = ?, exit_reason = ?
                 WHERE ticket = ? AND exit_time IS NULL
@@ -346,7 +355,8 @@ class TradingEngine:
             tr = pd.concat([h - l, abs(h - c.shift(1)), abs(l - c.shift(1))], axis=1).max(axis=1)
             atr = float(tr.rolling(14).mean().iloc[-1])
 
-        sl_dist = max(atr * 1.5, 2.0)
+        from config.settings import SL_SLIPPAGE
+        sl_dist = max(atr * 1.5, 2.0) + SL_SLIPPAGE
         if direction.upper() == "LONG":
             entry, sl = ask, round(ask - sl_dist, 2)
             otype = mt5.ORDER_TYPE_BUY
