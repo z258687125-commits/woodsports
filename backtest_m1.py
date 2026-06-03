@@ -80,7 +80,7 @@ def signal_from_row(df: pd.DataFrame, i: int) -> dict | None:
                     return {"d": "SHORT", "entry": row['close'], "sl": sl, "tp": ml - atr * 0.5, "m": "B"}
 
     # T 信号
-    if i >= 30 and row['adx'] >= 20:
+    if i >= 30 and row['adx'] >= 15:
         from config.settings import MAX_RISK_R
         prev = df.iloc[i - 1]
         atr = row['atr14']
@@ -91,12 +91,12 @@ def signal_from_row(df: pd.DataFrame, i: int) -> dict | None:
 
         if ema_bull and row['pdi'] > row['mdi'] and abs(row['low'] - ema_zone) < atr * 0.6 and row['close'] > row['ema20']:
             lw = min(prev['close'], prev['open']) - prev['low']
-            if lw > abs(prev['close'] - prev['open']) * 0.8:
+            if lw > abs(prev['close'] - prev['open']) * 0.5:
                 sl = max(row['close'] - SL, row['low'] - atr * 0.2)
                 return {"d": "LONG", "entry": row['close'], "sl": sl, "tp": row['h20'] + atr * 0.5, "m": "T"}
         if ema_bear and row['mdi'] > row['pdi'] and abs(row['high'] - ema_zone) < atr * 0.6 and row['close'] < row['ema20']:
             uw = prev['high'] - max(prev['close'], prev['open'])
-            if uw > abs(prev['close'] - prev['open']) * 0.8:
+            if uw > abs(prev['close'] - prev['open']) * 0.5:
                 sl = min(row['close'] + SL, row['high'] + atr * 0.2)
                 return {"d": "SHORT", "entry": row['close'], "sl": sl, "tp": row['l20'] - atr * 0.5, "m": "T"}
 

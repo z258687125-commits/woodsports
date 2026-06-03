@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from config.settings import MAX_RISK_R, ADX_PERIOD, ATR_PERIOD
 
 # M1 优化参数
-ADX_THRESHOLD_M1 = 20
-WICK_RATIO_M1 = 0.8
+ADX_THRESHOLD_M1 = 15
+WICK_RATIO_M1 = 0.5
 
 
 @dataclass
