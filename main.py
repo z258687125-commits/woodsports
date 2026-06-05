@@ -248,8 +248,8 @@ def _record_closed_trade(ticket: int, exit_reason: str = "UNKNOWN"):
         import MetaTrader5 as mt5
         from datetime import timedelta
 
-        # 从历史订单获取实际平仓价
-        history = mt5.history_deals_get(ticket=ticket)
+        # 从历史成交获取实际平仓价（用position=不是ticket=）
+        history = mt5.history_deals_get(position=ticket)
         exit_price = None
         profit = None
         if history and len(history) > 0:

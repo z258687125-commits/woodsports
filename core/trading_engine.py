@@ -95,6 +95,7 @@ class TradingEngine:
 
     def _loop_inner(self, dry_run: bool):
         scan_count = 0
+        self._guard_tick = 0
 
         while self.running:
             try:
@@ -270,6 +271,12 @@ class TradingEngine:
     # 持仓管理
     # ------------------------------------------------------------------
     def _monitor_exits(self):
+        self._guard_tick += 1
+
+        # 每30秒检查：DB里标记为持仓中但MT5已平仓的，补写入库
+        if self._guard_tick % 60 == 0:
+            self._reconcile_db()
+
         tick = mt5_connector.get_current_tick()
         if tick is None:
             return
@@ -311,10 +318,42 @@ class TradingEngine:
                 order_executor.active_trailing_stops.pop(ticket, None)
                 self._position_open_times.pop(ticket, None)
 
+    def _reconcile_db(self):
+        """同步DB：查出MT5已平仓但DB显示持仓中的记录，补全盈亏"""
+        try:
+            import MetaTrader5 as mt5
+            positions = mt5.positions_get(symbol="XAUUSD")
+            open_tickets = {p.ticket for p in positions} if positions else set()
+            db.connect()
+            db_open = db.conn.execute('SELECT ticket FROM trades WHERE exit_time IS NULL').fetchall()
+            fixed = 0
+            for row in db_open:
+                if row['ticket'] not in open_tickets:
+                    # 从MT5历史查盈亏
+                    exit_price = None
+                    profit = None
+                    deals = mt5.history_deals_get(position=row['ticket'])
+                    if deals:
+                        for d in deals:
+                            if d.entry == 1:
+                                exit_price = d.price
+                                profit = d.profit
+                                break
+                    db.conn.execute('''
+                        UPDATE trades SET exit_time=?, exit_price=?, profit_loss=?, exit_reason=?
+                        WHERE ticket=? AND exit_time IS NULL
+                    ''', (datetime.now(BJT).isoformat(), exit_price or 0, profit or 0, '补录', row['ticket']))
+                    db.conn.commit()
+                    fixed += 1
+            if fixed:
+                self._log(f"[DB同步] 补录 {fixed} 笔已平仓记录")
+        except Exception:
+            pass
+
     def _record_close(self, ticket, direction, reason, bar_time):
         try:
             import MetaTrader5 as mt5
-            deals = mt5.history_deals_get(ticket=ticket)
+            deals = mt5.history_deals_get(position=ticket)
             exit_price = None
             profit = None
             if deals:
