@@ -19,7 +19,7 @@ from core.risk_manager import risk_manager
 from core.order_executor import order_executor
 from core.logger import logger
 from config.sessions import is_trading_allowed, apply_session_modifier, get_session_info
-from config.settings import TIME_STOP_BARS
+from config.settings import TIME_STOP_BARS, TIME_STOP_BARS_TREND, TIME_STOP_BARS_RANGE
 from data.database import db
 
 BJT = pytz.timezone("Asia/Shanghai")
@@ -37,6 +37,7 @@ class TradingEngine:
         # 时间止损追踪
         self._position_open_times: Dict[int, Dict] = {}
         self._last_close_info = None
+        self.regime = "RANGING"  # 当前市场状态，默认震荡
         self._last_bar_time = None
 
     def set_callbacks(self, log: Callable = None, state: Callable = None):
@@ -153,6 +154,7 @@ class TradingEngine:
         df_m1_c = df_m1.iloc[:-1] if len(df_m1) > 1 else df_m1
 
         regime, regime_details = detect_regime(df_m5_c)
+        self.regime = regime.value
         result["details"]["regime"] = regime.value
         session_info = get_session_info(now)
         result["details"]["session"] = session_info
@@ -197,7 +199,10 @@ class TradingEngine:
                 self._log(f"[反手] {self._last_close_info['direction']} → {signal_data['direction']}")
                 self._last_close_info = None
 
-        if signal_data["confidence"] < 0.5:
+        # 震荡市过滤：置信度门槛提高到0.65
+        if regime == MarketRegime.RANGING and signal_data["confidence"] < 0.65:
+            result["action"] = "SKIP_RANGE"
+            result["details"]["reason"] = f"震荡市置信度{signal_data['confidence']:.2f}<0.65"
             return result
 
         if dry_run:
@@ -301,7 +306,15 @@ class TradingEngine:
                 rec["bars_held"] += 1
             rec["last_bar"] = latest_bar
 
-            if rec["bars_held"] >= TIME_STOP_BARS and pos.get("profit", 0) <= 0:
+            # 按市场状态选时间止损阈值
+            if self.regime in ("TRENDING_UP", "TRENDING_DOWN"):
+                ts_bars = TIME_STOP_BARS_TREND  # 趋势放长
+            elif self.regime == "RANGING":
+                ts_bars = TIME_STOP_BARS_RANGE   # 震荡缩短
+            else:
+                ts_bars = TIME_STOP_BARS          # 默认
+
+            if rec["bars_held"] >= ts_bars and pos.get("profit", 0) <= 0:
                 closed_dir = pos.get("direction", "")
                 if order_executor.close_position(ticket):
                     self._log(f"[时间止损] ticket={ticket} | {rec['bars_held']}根K线未盈利")

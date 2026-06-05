@@ -162,35 +162,43 @@ def detect_regime(df_m5: pd.DataFrame, df_m15: pd.DataFrame = None) -> Tuple[Mar
     }
 
     # === 判定逻辑 ===
+    # 优先级: 高波动 > 趋势 > 压缩 > 震荡
+    # 趋势必须在BB压缩之前判断，避免强趋势被偷判为压缩
 
     atr_ratio = latest_atr_short / (latest_atr_long + 1e-10)
     bb_ratio = latest_bb_width / (latest_bb_width_long + 1e-10)
     ema_bullish = latest_ema_fast > latest_ema_medium > latest_ema_slow
     ema_bearish = latest_ema_fast < latest_ema_medium < latest_ema_slow
+    has_trend = latest_adx > ADX_TREND_THRESHOLD and (ema_bullish or ema_bearish)
 
-    # 1. 高波动（优先判定）
+    # 1. 高波动（最优先）
     if atr_ratio > ATR_HIGH_VOL_RATIO:
         regime = MarketRegime.HIGH_VOLATILITY
         details["regime_reason"] = f"ATR比值 {atr_ratio:.2f} > {ATR_HIGH_VOL_RATIO}"
 
-    # 2. 压缩
+    # 2. 趋势（ADX强 + EMA排列明确）— 优先于压缩
+    elif has_trend and ema_bullish:
+        regime = MarketRegime.TRENDING_UP
+        details["regime_reason"] = f"ADX {latest_adx:.1f} > {ADX_TREND_THRESHOLD}, EMA多头排列"
+
+    elif has_trend and ema_bearish:
+        regime = MarketRegime.TRENDING_DOWN
+        details["regime_reason"] = f"ADX {latest_adx:.1f} > {ADX_TREND_THRESHOLD}, EMA空头排列"
+
+    # 3. 压缩（无趋势时才判断）
     elif bb_ratio < BB_COMPRESSION_RATIO:
         regime = MarketRegime.COMPRESSION
         details["regime_reason"] = f"BB带宽比 {bb_ratio:.3f} < {BB_COMPRESSION_RATIO}"
 
-    # 3. 上涨趋势
-    elif latest_adx > ADX_TREND_THRESHOLD and ema_bullish:
-        regime = MarketRegime.TRENDING_UP
-        details["regime_reason"] = f"ADX {latest_adx:.1f} > {ADX_TREND_THRESHOLD}, EMA多头排列"
-
-    # 4. 下跌趋势
-    elif latest_adx > ADX_TREND_THRESHOLD and ema_bearish:
-        regime = MarketRegime.TRENDING_DOWN
-        details["regime_reason"] = f"ADX {latest_adx:.1f} > {ADX_TREND_THRESHOLD}, EMA空头排列"
-
-    # 5. 震荡（默认）
+    # 4. 震荡（默认）
     else:
         regime = MarketRegime.RANGING
+        reasons = []
+        if latest_adx <= ADX_TREND_THRESHOLD:
+            reasons.append(f"ADX {latest_adx:.1f} ≤ {ADX_TREND_THRESHOLD}")
+        if not (ema_bullish or ema_bearish):
+            reasons.append("EMA交织无序")
+        details["regime_reason"] = "; ".join(reasons) if reasons else "无明显趋势特征"
         reasons = []
         if latest_adx <= ADX_TREND_THRESHOLD:
             reasons.append(f"ADX {latest_adx:.1f} ≤ {ADX_TREND_THRESHOLD}")

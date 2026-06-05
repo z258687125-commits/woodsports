@@ -26,7 +26,9 @@ MAX_TRADES_PER_DAY = 30          # 每日最大交易次数
 MAX_POSITIONS = 1                # 同时最大持仓数
 MAX_RISK_R = 7.50                # 最大止损距离（价格$）— 经回测优化
 SL_SLIPPAGE = 0.30               # 实盘滑点缓冲（价格$），加在技术止损位外
-TIME_STOP_BARS = 8               # 时间止损：入场后N根K线未盈利退出
+TIME_STOP_BARS = 8               # 时间止损默认值
+TIME_STOP_BARS_TREND = 15        # 趋势市时间止损（放长让利润跑）
+TIME_STOP_BARS_RANGE = 5         # 震荡市时间止损（缩短减少无效持仓）
 
 # ============================================================
 # 交易时间 (北京时间 UTC+8)

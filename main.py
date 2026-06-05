@@ -111,6 +111,11 @@ def execute_signal(signal_data: dict, strategy_model: str,
         logger.debug(f"信号置信度{confidence:.2f}<0.5，跳过")
         return False
 
+    # 震荡市提高门槛
+    if regime == MarketRegime.RANGING and confidence < 0.65:
+        logger.debug(f"震荡市置信度{confidence:.2f}<0.65，跳过")
+        return False
+
     comment = f"XAUUSD_{strategy_model}_{direction}_{regime.value}"
 
     if dry_run:
@@ -189,8 +194,8 @@ def monitor_exit_conditions():
     # 更新移动止损
     updates = order_executor.update_trailing_stops(bid, ask)
 
-    # ---- 时间止损检查（按M1 K线计数）----
-    from config.settings import TIME_STOP_BARS
+    # ---- 时间止损检查（按M1 K线计数 + 市场状态动态阈值）----
+    from config.settings import TIME_STOP_BARS, TIME_STOP_BARS_TREND, TIME_STOP_BARS_RANGE
     global _last_close_info
 
     # 只取一次M1数据，复用给所有持仓
@@ -212,8 +217,17 @@ def monitor_exit_conditions():
 
         bars_held = _position_open_times[ticket].get("bars_held", 0)
 
+        # 按市场状态选时间止损阈值
+        current_regime = getattr(mt5_connector, '_last_regime', 'RANGING') or 'RANGING'
+        if current_regime in ("TRENDING_UP", "TRENDING_DOWN"):
+            ts_bars = TIME_STOP_BARS_TREND
+        elif current_regime == "RANGING":
+            ts_bars = TIME_STOP_BARS_RANGE
+        else:
+            ts_bars = TIME_STOP_BARS
+
         # 时间止损: 持仓超过N根M1 K线且未盈利 → 退出
-        if bars_held >= TIME_STOP_BARS and pos["profit"] <= 0:
+        if bars_held >= ts_bars and pos["profit"] <= 0:
             logger.info(f"[时间止损] ticket={ticket} | 持仓{bars_held}根K线未盈利 | 强制平仓")
             closed_dir = pos.get("direction", "")
             success = order_executor.close_position(ticket)
@@ -328,6 +342,7 @@ def scan_and_trade(dry_run: bool = False) -> Dict:
     df_m5_closed = df_m5.iloc[:-1] if len(df_m5) > 1 else df_m5
     df_m1_closed = df_m1.iloc[:-1] if len(df_m1) > 1 else df_m1
     regime, regime_details = detect_regime(df_m5_closed)
+    mt5_connector._last_regime = regime.value  # 共享给止损逻辑
     result["details"]["regime"] = regime.value
     result["details"]["regime_details"] = regime_details
 
